@@ -140,6 +140,9 @@ pub struct TimelineView {
 	/// Each row's layout key at the last rebuild. Unlike `heights`, a zoom keeps it, so a
 	/// selection kept out of view always learns which rows changed.
 	row_keys: HashMap<Id, u64>,
+	/// Message revision behind each cached layout key; the fingerprint pass reuses a key only
+	/// while the revision still matches.
+	layout_keys: HashMap<Id, (u64, u64)>,
 	/// Selection orders of the pending rows last shown.
 	pending_orders: Vec<u64>,
 	// Heights can remain resize estimates; only these bounded active-row IDs were
@@ -291,6 +294,9 @@ fn channel_welcome(ui: &mut egui::Ui, channel: &model::Channel, height: f32) {
 
 /// Placeholder rows standing in for a pending older page.
 const OLDER_ROWS: usize = 2;
+/// Cached message layout keys. A window is far smaller; the cap only bounds the map when a
+/// channel is revisited many times without the entries being read again.
+const LAYOUT_KEYS: usize = 1024;
 fn loading_messages(ui: &mut egui::Ui, compact: bool) {
 	let height = ui.available_height().max(0.0);
 	let pitch = placeholder_pitch(compact);
@@ -1480,8 +1486,20 @@ fn row_key(
 	boundary: Option<Id>,
 	state: &State,
 ) -> u64 {
+	row_key_with(message, previous, boundary, state, layout_key(message))
+}
+/// [`row_key`] with the message's layout half supplied by the caller. The layout fingerprint
+/// keeps that half per message, so a state revision that only touches presence does not hash
+/// every visible payload again.
+fn row_key_with(
+	message: &Message,
+	previous: Option<&Message>,
+	boundary: Option<Id>,
+	state: &State,
+	layout: u64,
+) -> u64 {
 	let mut key = DefaultHasher::new();
-	layout_key(message).hash(&mut key);
+	layout.hash(&mut key);
 	grouped(previous, message, boundary).hash(&mut key);
 	previous
 		.is_none_or(|previous| timestamp(previous.id).date() != timestamp(message.id).date())
@@ -2383,6 +2401,20 @@ fn show_system(
 const MARK_READ_QUEUE: usize = 4;
 
 impl TimelineView {
+	/// A message's layout half, recomputed only when its revision moves. `session-cache` moves
+	/// that revision for every field [`layout_key`] hashes, so a hit is exact rather than a guess.
+	fn layout_key_of(&mut self, message: &Message) -> u64 {
+		let cached = self.layout_keys.get(&message.id).copied();
+		match cached {
+			Some((revision, key)) if revision == message.revision => key,
+			_ => {
+				let key = layout_key(message);
+				self.layout_keys.insert(message.id, (message.revision, key));
+				key
+			}
+		}
+	}
+
 	pub(super) fn show_fullscreen_video(&mut self, ctx: &egui::Context, state: &State) -> bool {
 		if self.video.is_fullscreen() {
 			// Runs before the timeline lays out, so the tweak is read directly.
@@ -2824,13 +2856,20 @@ impl TimelineView {
 			{
 				let deleted = state.timeline.is_deleted(message.id);
 				message.id.hash(&mut fingerprint);
-				row_key(message, previous, self.unread_boundary, state).hash(&mut fingerprint);
+				let layout = self.layout_key_of(message);
+				row_key_with(message, previous, self.unread_boundary, state, layout)
+					.hash(&mut fingerprint);
 				deleted.hash(&mut fingerprint);
 				previous = Some(message);
 			}
 			let fingerprint = fingerprint.finish();
 			layout_changed = self.layout_fingerprint != fingerprint;
 			self.layout_fingerprint = fingerprint;
+			// Rows that left the window never come back with the same revision, so the map only
+			// has to stay bounded rather than exact.
+			if self.layout_keys.len() > LAYOUT_KEYS {
+				self.layout_keys.clear();
+			}
 		}
 		let changed = self.revision == u64::MAX
 			|| layout_changed

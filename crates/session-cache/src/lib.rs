@@ -75,6 +75,9 @@ impl Timeline {
 			if let Some(nick) = next_nick {
 				message.author_nick = Some(nick);
 			}
+			// The row is laid out from the nickname and the role colours, so its revision moves
+			// with them even though the payload did not arrive again.
+			message.revision += 1;
 			self.bytes = self
 				.bytes
 				.saturating_sub(before)
@@ -266,7 +269,16 @@ impl Timeline {
 						|| previous.attachments != message.attachments
 						|| previous.embeds_suppressed != message.embeds_suppressed
 						|| previous.author_roles != message.author_roles
-						|| previous.author_nick != message.author_nick,
+						|| previous.author_nick != message.author_nick
+						// The timeline lays a row out from these as well, so a message's
+						// revision has to move whenever one of them does.
+						|| previous.author != message.author
+						|| previous.components != message.components
+						|| previous.reply_to != message.reply_to
+						|| previous.interaction != message.interaction
+						|| previous.forwarded != message.forwarded
+						|| previous.forward_origin != message.forward_origin
+						|| (previous.flags & (1 << 12)) != (message.flags & (1 << 12)),
 				);
 		}
 		self.bytes += message.bytes();
@@ -1344,6 +1356,25 @@ mod tests {
 		timeline.patch(patch).unwrap();
 		timeline.finish_page(vec![original], false).unwrap();
 		assert!(timeline.get(Id(1)).unwrap().mentions.is_empty());
+	}
+
+	#[test]
+	fn layout_fields_and_membership_move_the_row_revision() {
+		let mut timeline = Timeline::default();
+		let mut source = message(1);
+		timeline.insert(source.clone(), false, false).unwrap();
+		let revision = timeline.get(Id(1)).unwrap().revision;
+		// The timeline lays a row out from the author block, which no wire patch rewrites.
+		source.author.name = "Renamed".into();
+		timeline.insert(source, false, false).unwrap();
+		assert!(timeline.get(Id(1)).unwrap().revision > revision);
+
+		let revision = timeline.get(Id(1)).unwrap().revision;
+		assert!(timeline.apply_author_membership(Id(2), &[], Some("Nick")));
+		assert!(timeline.get(Id(1)).unwrap().revision > revision);
+		let revision = timeline.get(Id(1)).unwrap().revision;
+		assert!(!timeline.apply_author_membership(Id(2), &[], Some("Nick")));
+		assert_eq!(timeline.get(Id(1)).unwrap().revision, revision);
 	}
 	fn message(id: u64) -> Message {
 		Message {
