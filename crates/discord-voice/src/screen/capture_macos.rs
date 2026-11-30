@@ -409,6 +409,10 @@ pub(crate) struct Capture {
 }
 
 impl Capture {
+	/// ScreenCaptureKit hands over a fresh buffer per frame and the encoder loop only recycles
+	/// on Windows, where the capture callback packs the picture itself.
+	pub(crate) fn recycle(&self, _data: Vec<u8>) {}
+
 	pub(crate) fn start(
 		settings: Settings,
 		frames: SyncSender<RawFrame>,

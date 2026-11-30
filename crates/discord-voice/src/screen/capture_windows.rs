@@ -6,7 +6,7 @@ use crate::screen::convert::Picture;
 use crate::screen::{AudioChunk, RawFrame, Settings as CaptureSettings, Source, SourceId};
 use std::borrow::Cow;
 use std::sync::{
-	Arc,
+	Arc, Mutex,
 	atomic::{AtomicBool, AtomicU64, Ordering},
 	mpsc::SyncSender,
 };
@@ -103,7 +103,14 @@ struct Flags {
 	interval: Duration,
 	/// The selected quality: a source over the sharing budget is fitted into it.
 	settings: CaptureSettings,
+	/// Packed frame buffers the encoder loop has finished with, for the next capture to fill.
+	spare: Arc<Mutex<Vec<Vec<u8>>>>,
 }
+
+/// How many packed frames may wait for reuse.
+const MAX_SPARE_FRAMES: usize = 3;
+/// Total bytes those frames may hold; a 4K picture alone is 33 MiB.
+const MAX_SPARE_BYTES: usize = 96 * 1024 * 1024;
 
 struct Handler(Flags);
 
@@ -171,7 +178,16 @@ impl GraphicsCaptureApiHandler for Handler {
 				self.0.stop.store(true, Ordering::Release);
 				return Err("Captured frame dimensions are invalid");
 			};
-			let mut data = Vec::with_capacity(data_len);
+			// Reuse a buffer the encoder loop handed back: a fresh 1080p picture per frame is
+			// ~8 MiB of allocation and page faults inside the capture callback.
+			let recycled = self.0.spare.lock().ok().and_then(|mut spare| spare.pop());
+			let mut data = match recycled {
+				Some(mut buffer) if buffer.capacity() >= data_len => {
+					buffer.clear();
+					buffer
+				}
+				_ => Vec::with_capacity(data_len),
+			};
 			for row in source.chunks_exact(stride) {
 				data.extend_from_slice(&row[..row_bytes]);
 			}
@@ -217,9 +233,26 @@ impl GraphicsCaptureApiHandler for Handler {
 pub(crate) struct Capture {
 	control: Option<CaptureControl<Handler, &'static str>>,
 	audio: Option<audio::Audio>,
+	spare: Arc<Mutex<Vec<Vec<u8>>>>,
 }
 
 impl Capture {
+	/// Takes a packed frame buffer back for the next capture to fill. Bounded: a burst keeps at
+	/// most a few pictures alive and drops the rest, so a share cannot grow a frame pool.
+	pub(crate) fn recycle(&self, data: Vec<u8>) {
+		if data.capacity() == 0 {
+			return;
+		}
+		let Ok(mut spare) = self.spare.lock() else {
+			return;
+		};
+		if spare.len() >= MAX_SPARE_FRAMES
+			|| spare.iter().map(Vec::capacity).sum::<usize>() + data.capacity() > MAX_SPARE_BYTES
+		{
+			return;
+		}
+		spare.push(data);
+	}
 	/// Starts capturing the selected source and, when asked, system audio. A failure carries the
 	/// reason shown to the person, including the Windows error code when audio reported one.
 	#[allow(clippy::too_many_arguments)] // One capture's output, stop, readiness, audio and consent flags.
@@ -244,6 +277,7 @@ impl Capture {
 		}
 		// The shared window's process, so a window share captures only that application's audio.
 		let mut window_process = None;
+		let spare = Arc::new(Mutex::new(Vec::new()));
 		let mut capture = match settings.source {
 			SourceId::Display(id) => {
 				let monitor = Monitor::enumerate()
@@ -251,7 +285,15 @@ impl Capture {
 					.into_iter()
 					.find(|monitor| monitor_id(monitor) == id)
 					.ok_or("Selected display is no longer available")?;
-				start_item(settings, monitor, frames, stop.clone(), pending, cancel)
+				start_item(
+					settings,
+					monitor,
+					frames,
+					stop.clone(),
+					pending,
+					cancel,
+					spare.clone(),
+				)
 			}
 			SourceId::Window(id) => {
 				let window = Window::enumerate()
@@ -260,7 +302,15 @@ impl Capture {
 					.find(|window| window_id(window) == id)
 					.ok_or("Selected window is no longer available")?;
 				window_process = window.process_id().ok();
-				start_item(settings, window, frames, stop.clone(), pending, cancel)
+				start_item(
+					settings,
+					window,
+					frames,
+					stop.clone(),
+					pending,
+					cancel,
+					spare.clone(),
+				)
 			}
 			#[allow(unreachable_patterns)] // Portal may be absent from platform-scoped models.
 			_ => return Err("The desktop screen picker is available only on Linux".into()),
@@ -348,6 +398,7 @@ fn start_item<T>(
 	stop: Arc<AtomicBool>,
 	pending: Arc<AtomicBool>,
 	cancel: Arc<AtomicBool>,
+	spare: Arc<Mutex<Vec<Vec<u8>>>>,
 ) -> Result<Capture, &'static str>
 where
 	T: NativeSource,
@@ -373,6 +424,7 @@ where
 		next_frame: Instant::now(),
 		interval: Duration::from_secs_f64(1.0 / f64::from(settings.fps)),
 		settings,
+		spare: spare.clone(),
 	};
 	let cursor =
 		if settings.cursor && GraphicsCaptureApi::is_cursor_settings_supported().unwrap_or(false) {
@@ -408,6 +460,7 @@ where
 	Ok(Capture {
 		control: Some(control),
 		audio: None,
+		spare,
 	})
 }
 

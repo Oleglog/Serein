@@ -208,6 +208,9 @@ impl Audio {
 		let thread = std::thread::Builder::new()
 			.name("voice-audio".into())
 			.spawn(move || {
+				// Capture frames are mixed and processed on this thread, so it carries the
+				// audio deadline. The guard hands the thread back when the call ends.
+				let _class = crate::timer::Mmcss::enter("Audio");
 				let mut metrics = Metrics::new(Scope::Audio);
 				let mut streams: Option<(u64, Streams)> = None;
 				let mut echo = echo::Echo::new();

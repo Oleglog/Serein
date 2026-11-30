@@ -413,12 +413,25 @@ fn encode_loop(
 			}
 			wake();
 		}
+		// Hand the picture this one displaces back to the capture thread for reuse. Only an
+		// arriving frame displaces the retained one, so a change-driven capture that sends
+		// nothing keeps the picture `retain_screen_frame` holds for keyframe requests.
+		let displaced = if frame.is_some() {
+			latest_frame.take()
+		} else {
+			None
+		};
 		let encode = retain_screen_frame(
 			&mut latest_frame,
 			frame,
 			ready.load(Ordering::Acquire),
 			keyframe.load(Ordering::Acquire),
 		)?;
+		if let Some(old) = displaced {
+			// The encoder has already read it; the capture thread refills the same allocation
+			// instead of faulting in a fresh multi-megabyte picture on the next frame.
+			_native.recycle(old.data);
+		}
 		// Local capture remains available while alone; only secure media is encoded or queued.
 		if !ready.load(Ordering::Acquire) {
 			encoding = None;

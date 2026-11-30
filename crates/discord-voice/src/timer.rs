@@ -89,6 +89,58 @@ impl Drop for Resolution {
 	}
 }
 
+/// The Windows multimedia class a thread enters while it has to meet an audio deadline, so
+/// the scheduler treats it as a real-time task instead of ordinary background work. Dropping
+/// it hands the thread back to the ordinary scheduler. A refused request leaves the thread
+/// exactly as it was: the class is a latency hint, never a requirement.
+pub(crate) struct Mmcss {
+	#[cfg(target_os = "windows")]
+	handle: usize,
+}
+
+#[cfg(target_os = "windows")]
+#[link(name = "avrt")]
+#[allow(unsafe_code)]
+unsafe extern "system" {
+	/// Joins the named task class and returns its handle, or null when the class is refused.
+	fn AvSetMmThreadCharacteristicsW(task_name: *const u16, task_index: *mut u32) -> usize;
+	/// Leaves the class with the handle the matching call above returned on this thread.
+	fn AvRevertMmThreadCharacteristics(task_handle: usize) -> i32;
+}
+
+impl Mmcss {
+	#[allow(unsafe_code)]
+	pub(crate) fn enter(task: &str) -> Self {
+		#[cfg(target_os = "windows")]
+		{
+			let wide: Vec<u16> = task.encode_utf16().chain(std::iter::once(0)).collect();
+			let mut index = 0u32;
+			// SAFETY: The name is NUL-terminated and outlives the call, and the task index
+			// pointer stays valid for its duration.
+			let handle = unsafe { AvSetMmThreadCharacteristicsW(wide.as_ptr(), &mut index) };
+			return Self { handle };
+		}
+		#[cfg(not(target_os = "windows"))]
+		{
+			let _ = task;
+			Self {}
+		}
+	}
+}
+
+impl Drop for Mmcss {
+	#[allow(unsafe_code)]
+	fn drop(&mut self) {
+		#[cfg(target_os = "windows")]
+		if self.handle != 0 {
+			// SAFETY: Balanced with the successful call in `enter` on the same thread.
+			unsafe {
+				AvRevertMmThreadCharacteristics(self.handle);
+			}
+		}
+	}
+}
+
 /// Run one media loop on its own thread and single-threaded runtime, so gateway, image and
 /// UI tasks on the shared application runtime cannot delay audio ticks or paced video.
 /// Dropping the returned future (a task abort) stops the loop at its next await.

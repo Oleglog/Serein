@@ -19,6 +19,8 @@ use windows::{
 
 const UNAVAILABLE: &str = "Windows hardware video encoding is unavailable";
 const FAILED: &str = "Windows hardware video encoding failed";
+/// How long a wait spins for the transform's event before falling back to 1 ms sleeps.
+const SPIN: Duration = Duration::from_micros(150);
 
 struct Runtime(PhantomData<Rc<()>>);
 
@@ -276,7 +278,15 @@ impl Encoder {
 	}
 
 	fn wait_until(&mut self, ready: impl Fn(&Self) -> bool) -> Result<(), &'static str> {
-		let deadline = Instant::now() + Duration::from_millis(250);
+		let start = Instant::now();
+		let deadline = start + Duration::from_millis(250);
+		// The transform queues the event for the call it just accepted, so it normally
+		// arrives within microseconds. This process raises the timer interrupt to 1 ms
+		// (`crate::timer`), which means any sleep rounds up to a whole millisecond - the
+		// latency the encoder used to add to every frame. Spin briefly for the event and
+		// only then pay for scheduler wake-ups; the budget keeps a stalled transform from
+		// keeping a core busy.
+		let spin_until = start + SPIN;
 		while !ready(self) {
 			// SAFETY: Event polling stays on the worker that owns this MFT.
 			let event = unsafe { self.events.GetEvent(MF_EVENT_FLAG_NO_WAIT) };
@@ -293,10 +303,15 @@ impl Encoder {
 					}
 				},
 				Err(error) if error.code() == MF_E_NO_EVENTS_AVAILABLE => {
-					if Instant::now() >= deadline {
+					let now = Instant::now();
+					if now >= deadline {
 						return Err(FAILED);
 					}
-					std::thread::sleep(Duration::from_millis(1));
+					if now < spin_until {
+						std::hint::spin_loop();
+					} else {
+						std::thread::sleep(Duration::from_millis(1));
+					}
 				}
 				Err(_) => return Err(FAILED),
 			}
