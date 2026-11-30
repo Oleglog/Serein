@@ -3048,8 +3048,14 @@ impl Formatted {
 				.unwrap_or_else(|| ui.fonts_mut(|fonts| fonts.row_height(&format.font_id)));
 			line.map_or(height, |line| height.max(line))
 		});
-		let (job, mut inlines) =
-			Self::run_job(ui, spans, query, line, shared, bidi.is_some(), |ui| {
+		let (job, mut inlines) = Self::run_job(
+			ui,
+			spans,
+			query,
+			line,
+			shared.is_some(),
+			bidi.is_some(),
+			|ui| {
 				let mut job = LayoutJob::default();
 				job.halign = if right_aligned {
 					egui::Align::RIGHT
@@ -3181,7 +3187,8 @@ impl Formatted {
 					}
 				}
 				(job, inlines)
-			});
+			},
+		);
 		let label = egui::Label::new(job)
 			.wrap()
 			.halign(if right_aligned {
