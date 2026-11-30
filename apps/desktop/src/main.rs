@@ -1160,6 +1160,8 @@ struct Desktop {
 	window_transparent: bool,
 	reading: reading_settings::ReadingSettings,
 	app_settings: app_settings::Settings,
+	/// When the preference snapshot was last rebuilt; the snapshot clones device state.
+	preferences_observed: Option<std::time::Instant>,
 	font_picker: Option<std::sync::mpsc::Receiver<font_import::Selected>>,
 	font_families: Option<std::sync::mpsc::Receiver<Vec<String>>>,
 	updater: updater::Updater,
@@ -2762,6 +2764,7 @@ impl Desktop {
 				.then(rendering_demo::RenderingDemo::default),
 			avatars: None,
 			avatar_cleanup: None,
+			preferences_observed: None,
 			avatar_start_failed: false,
 			avatar_clear_account: None,
 			voice: voice::Voice::default(),
@@ -3112,6 +3115,16 @@ impl Desktop {
 		if self.fixture_only || self.state.demo {
 			return;
 		}
+		// The snapshot clones keybinds, folders and per-user voice state, so device
+		// preferences are observed a few times a second instead of on every frame.
+		let now = std::time::Instant::now();
+		if self
+			.preferences_observed
+			.is_some_and(|last| now.duration_since(last) < Duration::from_millis(250))
+		{
+			return;
+		}
+		self.preferences_observed = Some(now);
 		self.app_settings.observe(&self.messaging);
 		self.cache_pending += usize::from(
 			self.app_settings
@@ -5101,7 +5114,9 @@ impl Desktop {
 				ctx.request_repaint();
 			}
 			self.messaging.image_cache_usage = worker.usage();
-			for _ in 0..32 {
+			// Each accepted avatar uploads a texture in this frame; draining the whole
+			// worker queue at once stalled the frame after a channel switch.
+			for _ in 0..8 {
 				let Some(result) = worker.poll() else {
 					break;
 				};
