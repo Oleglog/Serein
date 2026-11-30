@@ -1,0 +1,41 @@
+name: fork-checks
+
+on:
+  push:
+    branches: ['perf/**', 'main']
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+
+concurrency:
+  group: fork-checks-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    # The fork is Windows-only: this is the fastest gate that still compiles the
+    # changed crates for the target the release workflow ships.
+    if: github.event.pull_request.draft != true
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2.9.2
+        with:
+          cache-on-failure: true
+      - name: Formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy for the touched crates
+        run: cargo clippy -p ui -p serein --all-targets --locked -- -D warnings
+      - name: Unit tests for the UI crate
+        run: cargo test -p ui --locked --lib
+      - name: Production build check
+        run: cargo check -p serein --bin serein --no-default-features --locked
