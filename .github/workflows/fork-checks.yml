@@ -35,7 +35,7 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy for the touched crates
         run: cargo clippy -p ui -p serein --all-targets --locked -- -D warnings
-      - name: Unit tests for the UI crate
-        run: cargo test -p ui --locked --lib
+      - name: Unit tests for the crates this fork changes
+        run: cargo test -p ui -p session-cache --locked --lib
       - name: Production build check
         run: cargo check -p serein --bin serein --no-default-features --locked

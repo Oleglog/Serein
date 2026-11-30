@@ -21,6 +21,15 @@ UI frame path and the screen-share path, plus the fork's own CI, audit and relea
   clones keybinds, folders and per-user voice state, and was rebuilt every frame; it is now rebuilt
   at most four times a second.
 
+- **Timeline fingerprint reuse** (`crates/ui/src/timeline.rs`, `crates/session-cache/src/lib.rs`).
+  The timeline hashed every visible row whenever any state revision arrived - presence, typing, an
+  unrelated channel - and most of that work was re-hashing each message's content, embeds,
+  attachments and reactions. A message's revision now moves for every field its row is laid out
+  from (the author block, components, the reply target, interactions, the forwarded origin and the
+  crosspost flag were missing, and an in-place membership update did not move it at all), so the
+  pass can keep each row's layout half next to its revision and recompute it only when the revision
+  actually changes. The verdict is unchanged; the repeated hashing is gone.
+
 ## Screen share and voice
 
 - **Capture buffer reuse** (`crates/discord-voice/src/screen/capture_windows.rs`). Each captured
@@ -48,12 +57,6 @@ UI frame path and the screen-share path, plus the fork's own CI, audit and relea
 
 ## Considered and not changed
 
-- **Timeline layout fingerprint.** The pass that runs on every `state.revision` change is
-  expensive, but no provably sound cheap version exists inside `timeline.rs`: `Message::revision`
-  is neither necessary nor sufficient for layout, member and role renames change layout with no
-  message revision, and a reloaded page resets revisions to zero. Making it fast needs a layout
-  revision owned by `session-cache` plus a member/name revision in `client-core`, and a wrong one
-  silently breaks message updates or yanks the scroll anchor. That is a separate, focused change.
 - **Global hotkeys.** The polling in `crates/platform/src/hotkeys/poll.rs` is deliberate: the module
   header documents that registering a plain key would take it from every other application, and
   `RegisterHotKey` reports key presses only, which cannot implement push-to-talk release.
