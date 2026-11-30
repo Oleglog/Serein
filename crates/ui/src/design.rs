@@ -395,7 +395,7 @@ pub fn builtin_colors(dark: bool, variant: Variant) -> Palette {
 	};
 	customize(palette, primary_color())
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct ExtensionPalette {
 	colors: [Option<Color32>; 18],
 	backdrop: Option<[Color32; 2]>,
@@ -908,8 +908,40 @@ fn resolved_colors(dark: bool, variant: Variant) -> Palette {
 		customize(palette, primary_color())
 	}
 }
+/// Every input `resolved_colors` reads: a changed mode, variant, accent or extension palette is
+/// a different key, so the cache never needs invalidating.
+#[derive(Clone, Copy, PartialEq)]
+struct PaletteKey {
+	dark: bool,
+	variant: Variant,
+	primary: Option<[u8; 3]>,
+	extension: Option<[ExtensionPalette; 2]>,
+}
+thread_local! {
+	static PALETTE_CACHE: std::cell::RefCell<Option<(PaletteKey, Palette)>> = const { std::cell::RefCell::new(None) };
+}
+/// [`resolved_colors`] memoised for the single UI thread: one contrast pass per theme.
+fn cached_colors(dark: bool, variant: Variant) -> Palette {
+	let key = PaletteKey {
+		dark,
+		variant,
+		primary: primary_color(),
+		extension: EXTENSION_THEME.get(),
+	};
+	PALETTE_CACHE.with(|cache| {
+		let mut cache = cache.borrow_mut();
+		if let Some((cached, palette)) = &*cache
+			&& *cached == key
+		{
+			return *palette;
+		}
+		let palette = resolved_colors(dark, variant);
+		*cache = Some((key, palette));
+		palette
+	})
+}
 pub fn colors(dark: bool, variant: Variant) -> Palette {
-	let mut palette = resolved_colors(dark, variant);
+	let mut palette = cached_colors(dark, variant);
 	let (enabled, transparency, _) = window_effects();
 	if enabled && transparency > 0 {
 		let alpha = 100 - u16::from(transparency);
@@ -983,7 +1015,7 @@ pub fn palette_for(ctx: &egui::Context) -> Palette {
 /// Resolve them before desktop transparency: fully transparent premultiplied colors
 /// have already lost their RGB, so restoring their alpha would create black controls.
 pub(crate) fn control_colors(dark: bool, variant: Variant) -> Palette {
-	opaque_surfaces(resolved_colors(dark, variant))
+	opaque_surfaces(cached_colors(dark, variant))
 }
 /// Main surfaces preserve gradient presets; widgets and popouts use opaque surfaces.
 pub fn window_palette(ui: &egui::Ui) -> Palette {
