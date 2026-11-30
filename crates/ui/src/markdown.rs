@@ -3056,11 +3056,13 @@ impl Formatted {
 			shared.is_some(),
 			bidi.is_some(),
 			|ui| {
-				let mut job = LayoutJob::default();
-				job.halign = if right_aligned {
-					egui::Align::RIGHT
-				} else {
-					egui::Align::LEFT
+				let mut job = LayoutJob {
+					halign: if right_aligned {
+						egui::Align::RIGHT
+					} else {
+						egui::Align::LEFT
+					},
+					..LayoutJob::default()
 				};
 				let mut inlines: Vec<Inline> = Vec::new();
 				// Label overwrites the first section's leading space with the wrap indentation.
