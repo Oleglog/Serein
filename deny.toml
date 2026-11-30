@@ -153,6 +153,10 @@ version = 2
 # A yanked release is worth seeing, but it is not a vulnerability while the lock
 # still resolves; `cargo audit` reports the same thing.
 yanked = "warn"
+# An unmaintained crate is a maintenance risk, not an exploitable bug: report it and
+# keep the failing signal for real vulnerabilities, which is what this job is for.
+unmaintained = "warn"
+notice = "warn"
 # RUSTSEC-2026-0620: scalar multiplication bug in curve25519-dalek's AVX-512 backend.
 # These builds are x86_64-pc-windows-msvc with default features: no
 # `curve25519_dalek_backend="avx512"` cfg, no `target-cpu=native`, so the affected
