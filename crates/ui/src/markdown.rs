@@ -2,7 +2,7 @@
 use egui::{FontId, Stroke, TextFormat, text::LayoutJob};
 use model::Id;
 use pulldown_cmark::{CodeBlockKind, Event, LinkType, Options, Parser, Tag, TagEnd};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use unicode_segmentation::UnicodeSegmentation;
 
 /// Maximum rendered source bytes; metadata fingerprints use the same boundary.
@@ -569,6 +569,101 @@ impl FormatCache {
 		}
 		&self.entries.get(&id).expect("one bounded message fits").1
 	}
+}
+
+/// One blank slot standing in for a custom emoji or an inline image in a run's job.
+#[derive(Clone)]
+struct Inline {
+	text: String,
+	custom: Option<model::Id>,
+	cell: Option<usize>,
+	image: Option<egui::Image<'static>>,
+}
+
+/// Every value a job copies out of the UI style: colours, family, size and baseline.
+#[derive(PartialEq)]
+struct JobStyle {
+	palette: crate::design::Palette,
+	text: egui::Color32,
+	strong: egui::Color32,
+	weak: egui::Color32,
+	link: egui::Color32,
+	code: egui::Color32,
+	panel: egui::Color32,
+	body: FontId,
+	semibold: egui::FontFamily,
+	valign: egui::Align,
+	/// `crate::emoji::inline_size`: the slot advance of inline artwork.
+	emoji: f32,
+}
+
+impl JobStyle {
+	fn new(ui: &egui::Ui) -> Self {
+		let visuals = ui.visuals();
+		Self {
+			palette: crate::design::palette(ui),
+			text: visuals.text_color(),
+			strong: visuals.strong_text_color(),
+			weak: visuals.weak_text_color(),
+			link: visuals.hyperlink_color,
+			code: visuals.code.bg_color,
+			panel: visuals.panel_fill,
+			body: egui::TextStyle::Body.resolve(ui.style()),
+			semibold: crate::design::semibold_family(ui.ctx()),
+			valign: ui.text_valign(),
+			emoji: crate::emoji::inline_size(ui),
+		}
+	}
+}
+
+/// Font identity a job's measurements depend on: list-marker indents and emoji slots are
+/// measured from the active faces, so a replaced face, a new fallback or a cleared atlas
+/// invalidates them.
+#[derive(Clone, Copy, PartialEq)]
+struct JobFonts {
+	scale: f32,
+	faces: (usize, usize, u32),
+	discovered: usize,
+	generation: usize,
+}
+
+impl JobFonts {
+	fn new(ctx: &egui::Context) -> Self {
+		let (discovered, generation) =
+			ctx.fonts(|fonts| (fonts.discovered_fonts().len(), fonts.layout_generation()));
+		Self {
+			scale: ctx.pixels_per_point(),
+			faces: crate::fonts::revision(ctx),
+			discovered,
+			generation,
+		}
+	}
+}
+
+/// Visible messages rebuild their jobs every frame, so each distinct run is laid out once and
+/// kept until the style, the font metrics or the run itself changes.
+const JOB_CACHE_ITEMS: usize = 256;
+const JOB_CACHE_BYTES: usize = 512 * 1024;
+const JOB_ENTRY_BYTES: usize = 64 * 1024;
+
+struct JobEntry {
+	spans: Vec<(String, Style)>,
+	query: String,
+	line: Option<f32>,
+	shared: bool,
+	job: LayoutJob,
+	/// Built before artwork is resolved, so a cached slot never carries a stale image.
+	inlines: Vec<Inline>,
+	bytes: usize,
+}
+
+#[derive(Default)]
+struct JobCache {
+	/// A style or font change drops every entry, none of which could match the new one.
+	style: Option<JobStyle>,
+	fonts: Option<JobFonts>,
+	entries: VecDeque<JobEntry>,
+	bytes: usize,
 }
 
 /// The URL passed to the OS is exactly the normalized target displayed for confirmation.
@@ -2790,6 +2885,100 @@ impl Formatted {
 			.surface
 			.mapped_run(ui, &response, rect.min, layout, artwork, highlights);
 	}
+	/// A run's job, reused while its spans, the search query, the row height and the UI style
+	/// stay the same. `build` runs only on a miss; a stored job holds no resolved artwork.
+	fn run_job(
+		ui: &egui::Ui,
+		spans: &[(String, Style)],
+		query: &str,
+		line: Option<f32>,
+		shared: bool,
+		reordered: bool,
+		build: impl FnOnce(&egui::Ui) -> (LayoutJob, Vec<Inline>),
+	) -> (LayoutJob, Vec<Inline>) {
+		// Spans put in visual order are rebuilt from a temporary copy of their text each frame.
+		if reordered {
+			return build(ui);
+		}
+		let ctx = ui.ctx();
+		let id = egui::Id::unique("bounded-markdown-job-cache");
+		let cache = ctx.data_mut(|data| {
+			data.get_temp::<std::sync::Arc<std::sync::Mutex<JobCache>>>(id)
+				.unwrap_or_else(|| {
+					let cache = std::sync::Arc::new(std::sync::Mutex::new(JobCache::default()));
+					data.insert_temp(id, cache.clone());
+					cache
+				})
+		});
+		let style = JobStyle::new(ui);
+		let fonts = JobFonts::new(ctx);
+		let hit = {
+			let mut cache = cache.lock().expect("markdown job cache lock");
+			if cache.style.as_ref() != Some(&style) || cache.fonts != Some(fonts) {
+				cache.style = Some(style);
+				cache.fonts = Some(fonts);
+				cache.entries.clear();
+				cache.bytes = 0;
+			}
+			let index = cache.entries.iter().position(|entry| {
+				entry.line == line
+					&& entry.shared == shared
+					&& entry.query == query
+					&& entry.spans == spans
+			});
+			if let Some(index) = index {
+				let entry = cache.entries.remove(index).expect("known job entry");
+				let hit = (entry.job.clone(), entry.inlines.clone());
+				cache.entries.push_back(entry);
+				Some(hit)
+			} else {
+				None
+			}
+		};
+		if let Some(hit) = hit {
+			return hit;
+		}
+		let (job, inlines) = build(ui);
+		let mut stored = JobEntry {
+			spans: spans.to_vec(),
+			query: query.to_owned(),
+			line,
+			shared,
+			job: job.clone(),
+			inlines: inlines.clone(),
+			bytes: 0,
+		};
+		stored.bytes = size_of::<JobEntry>()
+			+ stored.spans.capacity() * size_of::<(String, Style)>()
+			+ stored
+				.spans
+				.iter()
+				.map(|(text, _)| text.capacity())
+				.sum::<usize>()
+			+ stored.query.capacity()
+			+ stored.job.text.capacity()
+			+ stored.job.sections.capacity() * size_of::<egui::text::LayoutSection>()
+			+ stored.inlines.capacity() * size_of::<Inline>()
+			+ stored
+				.inlines
+				.iter()
+				.map(|inline| inline.text.capacity())
+				.sum::<usize>();
+		if stored.bytes <= JOB_ENTRY_BYTES {
+			let mut cache = cache.lock().expect("markdown job cache lock");
+			while cache.entries.len() >= JOB_CACHE_ITEMS
+				|| cache.bytes + stored.bytes > JOB_CACHE_BYTES
+			{
+				let Some(old) = cache.entries.pop_front() else {
+					break;
+				};
+				cache.bytes -= old.bytes;
+			}
+			cache.bytes += stored.bytes;
+			cache.entries.push_back(stored);
+		}
+		(job, inlines)
+	}
 	/// One galley per run: emoji occupy fixed-width slots inside the text layout, so rows
 	/// holding artwork grow before any text on them is positioned. Separate widgets would
 	/// leave text placed earlier on the row misaligned with text placed after the emoji.
@@ -2807,12 +2996,6 @@ impl Formatted {
 		line: Option<f32>,
 		shared: Option<model::ImageShare>,
 	) -> egui::Response {
-		struct Inline {
-			text: String,
-			custom: Option<model::Id>,
-			cell: Option<usize>,
-			image: Option<egui::Image<'static>>,
-		}
 		/// Like `LayoutJob::append`, but never merges into a list marker: the merged section
 		/// would carry the marker's wrap indent on to the paragraphs after the item.
 		fn append_text(job: &mut LayoutJob, text: &str, format: egui::TextFormat) {
@@ -2835,7 +3018,6 @@ impl Formatted {
 		let link = url.is_some();
 		let mut atlas = None;
 		let body = egui::TextStyle::Body.resolve(ui.style());
-		let mut job = LayoutJob::default();
 		let source: String = spans.iter().map(|(text, _)| text.as_str()).collect();
 		let bidi = if shared.is_none() {
 			bidi_spans(spans)
@@ -2845,14 +3027,6 @@ impl Formatted {
 		let (spans, right_aligned) = bidi
 			.as_ref()
 			.map_or((spans, false), |(spans, right)| (spans.as_slice(), *right));
-		job.halign = if right_aligned {
-			egui::Align::RIGHT
-		} else {
-			egui::Align::LEFT
-		};
-		let mut inlines: Vec<Inline> = Vec::new();
-		// Label overwrites the first section's leading space with the wrap indentation.
-		job.append("", 0.0, Self::format(ui, &Style::default()));
 		// A run that ends with blank lines (`\n\n` before the next paragraph) makes egui drop
 		// the row's leading indent: the whole run is then shaped from the row start and stops
 		// wrapping at the remaining width, which paints it over the run before it. Shape the
@@ -2874,123 +3048,140 @@ impl Formatted {
 				.unwrap_or_else(|| ui.fonts_mut(|fonts| fonts.row_height(&format.font_id)));
 			line.map_or(height, |line| height.max(line))
 		});
-		let mut written = 0;
-		for (text, style) in spans {
-			let format = Self::format(ui, style);
-			let available = kept.saturating_sub(written).min(text.len());
-			written += available;
-			let text = &text[..available];
-			if style.list_marker && bidi.is_none() && !text.is_empty() {
-				// The item's wrapped rows start where its text does, as in Discord. The
-				// section that starts a paragraph sets that paragraph's wrap indent.
-				let width = ui
-					.fonts_mut(|fonts| {
-						fonts.layout_no_wrap(text.to_owned(), format.font_id.clone(), format.color)
-					})
-					.size()
-					.x;
-				let from = job.text.len();
-				job.text.push_str(text);
-				job.sections.push(egui::text::LayoutSection {
-					wrap_indent: width,
-					..egui::text::LayoutSection::new(
-						egui::text::ByteIndex(from)..egui::text::ByteIndex(job.text.len()),
-						format,
-					)
-				});
-				continue;
-			}
-			let mut start = 0;
-			let mut offset = 0;
-			while offset < text.len() {
-				let custom = (!style.code && shared.is_none())
-					.then(|| crate::emoji::custom_prefix(&text[offset..]))
-					.flatten();
-				let len = shared.map_or_else(
-					|| {
-						custom.map_or_else(
-							|| {
-								text[offset..]
-									.graphemes(true)
-									.next()
-									.expect("remaining text")
-									.len()
-							},
-							|(_, len)| len,
-						)
-					},
-					|_| text.len() - offset,
-				);
-				let cluster = &text[offset..offset + len];
-				let cell = if custom.is_none() && !style.code && shared.is_none() {
-					crate::emoji::lookup(cluster)
+		let (job, mut inlines) =
+			Self::run_job(ui, spans, query, line, shared, bidi.is_some(), |ui| {
+				let mut job = LayoutJob::default();
+				job.halign = if right_aligned {
+					egui::Align::RIGHT
 				} else {
-					None
+					egui::Align::LEFT
 				};
-				if cell.is_none() && custom.is_none() && shared.is_none() {
-					offset += len;
-					continue;
+				let mut inlines: Vec<Inline> = Vec::new();
+				// Label overwrites the first section's leading space with the wrap indentation.
+				job.append("", 0.0, Self::format(ui, &Style::default()));
+				let mut written = 0;
+				for (text, style) in spans {
+					let format = Self::format(ui, style);
+					let available = kept.saturating_sub(written).min(text.len());
+					written += available;
+					let text = &text[..available];
+					if style.list_marker && bidi.is_none() && !text.is_empty() {
+						// The item's wrapped rows start where its text does, as in Discord. The
+						// section that starts a paragraph sets that paragraph's wrap indent.
+						let width = ui
+							.fonts_mut(|fonts| {
+								fonts.layout_no_wrap(
+									text.to_owned(),
+									format.font_id.clone(),
+									format.color,
+								)
+							})
+							.size()
+							.x;
+						let from = job.text.len();
+						job.text.push_str(text);
+						job.sections.push(egui::text::LayoutSection {
+							wrap_indent: width,
+							..egui::text::LayoutSection::new(
+								egui::text::ByteIndex(from)..egui::text::ByteIndex(job.text.len()),
+								format,
+							)
+						});
+						continue;
+					}
+					let mut start = 0;
+					let mut offset = 0;
+					while offset < text.len() {
+						let custom = (!style.code && shared.is_none())
+							.then(|| crate::emoji::custom_prefix(&text[offset..]))
+							.flatten();
+						let len = shared.map_or_else(
+							|| {
+								custom.map_or_else(
+									|| {
+										text[offset..]
+											.graphemes(true)
+											.next()
+											.expect("remaining text")
+											.len()
+									},
+									|(_, len)| len,
+								)
+							},
+							|_| text.len() - offset,
+						);
+						let cluster = &text[offset..offset + len];
+						let cell = if custom.is_none() && !style.code && shared.is_none() {
+							crate::emoji::lookup(cluster)
+						} else {
+							None
+						};
+						if cell.is_none() && custom.is_none() && shared.is_none() {
+							offset += len;
+							continue;
+						}
+						if offset > start {
+							append_text(&mut job, &text[start..offset], format.clone());
+						}
+						// One blank glyph forms an unbroken inline slot; its
+						// character is expanded to the wire text below so selection copies the original.
+						job.append(" ", 0.0, crate::emoji::inline_format(ui, size, size));
+						inlines.push(Inline {
+							text: cluster.to_owned(),
+							custom: custom.map(|(id, _)| id),
+							cell,
+							image: None,
+						});
+						offset += len;
+						start = offset;
+					}
+					if start < text.len() {
+						append_text(&mut job, &text[start..], format);
+					}
 				}
-				if offset > start {
-					append_text(&mut job, &text[start..offset], format.clone());
+				if !query.is_empty() {
+					let mut sections = Vec::new();
+					for section in &job.sections {
+						let mut start = section.byte_range.start;
+						for (offset, matched) in job.text
+							[section.byte_range.start.0..section.byte_range.end.0]
+							.match_indices(query)
+						{
+							let from = section.byte_range.start + offset;
+							let mut normal = section.clone();
+							normal.byte_range = start..from;
+							sections.push(normal);
+							let mut highlighted = section.clone();
+							highlighted.byte_range = from..from + matched.len();
+							highlighted.format.background =
+								egui::Color32::from_rgba_unmultiplied(200, 160, 30, 85);
+							sections.push(highlighted);
+							start = from + matched.len();
+						}
+						let mut tail = section.clone();
+						tail.byte_range = start..section.byte_range.end;
+						sections.push(tail);
+					}
+					job.sections = sections;
 				}
-				// One blank glyph forms an unbroken inline slot; its
-				// character is expanded to the wire text below so selection copies the original.
-				job.append(" ", 0.0, crate::emoji::inline_format(ui, size, size));
-				inlines.push(Inline {
-					text: cluster.to_owned(),
-					custom: custom.map(|(id, _)| id),
-					cell,
-					image: None,
-				});
-				offset += len;
-				start = offset;
-			}
-			if start < text.len() {
-				append_text(&mut job, &text[start..], format);
-			}
-		}
-		if !query.is_empty() {
-			let mut sections = Vec::new();
-			for section in &job.sections {
-				let mut start = section.byte_range.start;
-				for (offset, matched) in job.text
-					[section.byte_range.start.0..section.byte_range.end.0]
-					.match_indices(query)
-				{
-					let from = section.byte_range.start + offset;
-					let mut normal = section.clone();
-					normal.byte_range = start..from;
-					sections.push(normal);
-					let mut highlighted = section.clone();
-					highlighted.byte_range = from..from + matched.len();
-					highlighted.format.background =
-						egui::Color32::from_rgba_unmultiplied(200, 160, 30, 85);
-					sections.push(highlighted);
-					start = from + matched.len();
+				// In a message with inline artwork every row has the artwork's height, so text
+				// centred in it lines up across separately laid out runs and pills. Underlines
+				// and backgrounds follow a glyph's line height: those sections keep the text's
+				// own height and are centred by the taller row instead.
+				if let Some(line) = line {
+					for section in &mut job.sections {
+						let format = &mut section.format;
+						if format.line_height.is_none()
+							&& format.underline == Stroke::NONE
+							&& format.background == egui::Color32::TRANSPARENT
+							&& ui.fonts_mut(|fonts| fonts.row_height(&format.font_id)) < line
+						{
+							format.line_height = Some(line);
+						}
+					}
 				}
-				let mut tail = section.clone();
-				tail.byte_range = start..section.byte_range.end;
-				sections.push(tail);
-			}
-			job.sections = sections;
-		}
-		// In a message with inline artwork every row has the artwork's height, so text
-		// centred in it lines up across separately laid out runs and pills. Underlines
-		// and backgrounds follow a glyph's line height: those sections keep the text's
-		// own height and are centred by the taller row instead.
-		if let Some(line) = line {
-			for section in &mut job.sections {
-				let format = &mut section.format;
-				if format.line_height.is_none()
-					&& format.underline == Stroke::NONE
-					&& format.background == egui::Color32::TRANSPARENT
-					&& ui.fonts_mut(|fonts| fonts.row_height(&format.font_id)) < line
-				{
-					format.line_height = Some(line);
-				}
-			}
-		}
+				(job, inlines)
+			});
 		let label = egui::Label::new(job)
 			.wrap()
 			.halign(if right_aligned {
