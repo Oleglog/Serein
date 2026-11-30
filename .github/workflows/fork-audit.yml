@@ -1,0 +1,46 @@
+name: fork-audit
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '41 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  advisories:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: Swatinem/rust-cache@v2.9.2
+        with:
+          key: cargo-audit-0.22.2
+          cache-targets: false
+      - run: cargo install cargo-audit --version 0.22.2 --locked --no-default-features
+      - name: Known advisories against the locked graph
+        run: cargo audit --deny warnings
+
+  policy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: Swatinem/rust-cache@v2.9.2
+        with:
+          key: cargo-deny-0.20.2
+      - run: cargo install cargo-deny --version 0.20.2 --locked
+      - run: cargo fetch --locked
+      - name: Duplicate versions, wildcards and advisories from deny.toml
+        run: cargo deny --locked check bans advisories
+      - name: Declared-license policy (same check as `cargo xtask licenses`)
+        run: cargo deny --locked --offline check licenses

@@ -144,3 +144,16 @@ allow = ["MPL-2.0"]
 name = "symphonia-bundle-flac"
 version = "=0.6.1"
 allow = ["MPL-2.0"]
+
+# Vulnerability and duplicate-version policy, run by the `fork-audit` workflow.
+# `cargo xtask licenses` reads only the [licenses] section, so these checks never
+# change the license gate.
+[advisories]
+version = 2
+yanked = "deny"
+
+[bans]
+# The graph intentionally carries several majors of the same crate (windows-sys,
+# getrandom, hashbrown); report them instead of failing the audit.
+multiple-versions = "warn"
+wildcards = "deny"
