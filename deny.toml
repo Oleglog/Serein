@@ -157,7 +157,6 @@ yanked = "warn"
 # would keep this gate red for Linux-only and font-path dependencies that the Windows
 # build does not ship; `cargo audit` still lists them as warnings.
 unmaintained = "none"
-notice = "warn"
 # RUSTSEC-2026-0620: scalar multiplication bug in curve25519-dalek's AVX-512 backend.
 # These builds are x86_64-pc-windows-msvc with default features: no
 # `curve25519_dalek_backend="avx512"` cfg, no `target-cpu=native`, so the affected
