@@ -118,7 +118,7 @@ impl Mmcss {
 			// SAFETY: The name is NUL-terminated and outlives the call, and the task index
 			// pointer stays valid for its duration.
 			let handle = unsafe { AvSetMmThreadCharacteristicsW(wide.as_ptr(), &mut index) };
-			return Self { handle };
+			Self { handle }
 		}
 		#[cfg(not(target_os = "windows"))]
 		{
