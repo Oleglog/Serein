@@ -150,10 +150,18 @@ allow = ["MPL-2.0"]
 # change the license gate.
 [advisories]
 version = 2
-yanked = "deny"
+# A yanked release is worth seeing, but it is not a vulnerability while the lock
+# still resolves; `cargo audit` reports the same thing.
+yanked = "warn"
+# RUSTSEC-2026-0620: scalar multiplication bug in curve25519-dalek's AVX-512 backend.
+# These builds are x86_64-pc-windows-msvc with default features: no
+# `curve25519_dalek_backend="avx512"` cfg, no `target-cpu=native`, so the affected
+# backend is not compiled in. Remove this entry when the dependency graph moves to 5.1.
+ignore = ["RUSTSEC-2026-0620"]
 
 [bans]
 # The graph intentionally carries several majors of the same crate (windows-sys,
 # getrandom, hashbrown); report them instead of failing the audit.
 multiple-versions = "warn"
-wildcards = "deny"
+# Workspace members depend on each other by path without a version requirement.
+wildcards = "allow"
